@@ -534,9 +534,15 @@ impl<'a> Locator<'a> {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        let own_pid = i64::from(std::process::id());
         let mut candidates: Vec<&Value> = windows
             .iter()
-            .filter(|window| window.get("pid").and_then(Value::as_i64).is_some())
+            .filter(|window| {
+                window
+                    .get("pid")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|pid| pid != own_pid)
+            })
             .collect();
         if let Some(app) = &spec.app {
             let by_name: Vec<&Value> = candidates

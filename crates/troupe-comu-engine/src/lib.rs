@@ -397,6 +397,50 @@ impl ComuEngine {
     }
 }
 
+const STEP_META_KEYS: &[&str] = &["tool", "args", "arguments", "wait_for", "expect", "timeout_ms"];
+
+const STEP_TOOL_SHORTHANDS: &[&str] = &[
+    "press",
+    "key",
+    "keypress",
+    "type",
+    "set",
+    "hover",
+    "mouse_move",
+    "return",
+    "enter",
+    "tab",
+    "escape",
+    "esc",
+    "space",
+    "backspace",
+    "up",
+    "down",
+    "left",
+    "right",
+    "home",
+    "end",
+    "pageup",
+    "pagedown",
+    "screenshot",
+];
+
+fn normalize_step_tool_name(name: &str) -> Option<&'static str> {
+    if let Some(raw) = resolve_allowed_step_tool(name) {
+        return Some(raw);
+    }
+    STEP_TOOL_SHORTHANDS
+        .iter()
+        .find_map(|alias| (*alias == name).then_some(*alias))
+}
+
+fn sanitize_step_payload(val: &mut Value) {
+    cua_driver_core::tool_args::sanitize_reserved_args(val);
+    if let Some(obj) = val.as_object_mut() {
+        obj.remove("session");
+    }
+}
+
 fn normalize_and_validate_run_steps(
     obj: &mut serde_json::Map<String, Value>,
 ) -> Result<(), String> {
@@ -407,23 +451,63 @@ fn normalize_and_validate_run_steps(
         let Some(step_obj) = step.as_object_mut() else {
             return Err(format!("step {idx} must be an object"));
         };
-        let Some(tool_name) = step_obj.get("tool").and_then(Value::as_str) else {
-            return Err(format!("step {idx} is missing a string `tool` name"));
-        };
-        let Some(raw_step_tool) = resolve_allowed_step_tool(tool_name) else {
-            return Err(format!(
-                "step {idx} references disallowed or unknown tool `{tool_name}`"
-            ));
-        };
-        step_obj.insert("tool".to_string(), Value::String(raw_step_tool.to_string()));
-        if let Some(step_args) = step_obj.get_mut("args") {
-            cua_driver_core::tool_args::sanitize_reserved_args(step_args);
-            if let Some(args_obj) = step_args.as_object_mut() {
-                args_obj.remove("session");
+        step_obj.remove("session");
+        if step_obj.get("args").is_none() {
+            if let Some(arguments) = step_obj.remove("arguments") {
+                step_obj.insert("args".to_string(), arguments);
+            }
+        }
+
+        if let Some(tool_val) = step_obj.get("tool").cloned() {
+            let Some(tool_name) = tool_val.as_str() else {
+                return Err(format!("step {idx} `tool` must be a string"));
+            };
+            let Some(raw_step_tool) = normalize_step_tool_name(tool_name) else {
+                return Err(format!(
+                    "step {idx} references disallowed or unknown tool `{tool_name}`"
+                ));
+            };
+            step_obj.insert("tool".to_string(), Value::String(raw_step_tool.to_string()));
+            if let Some(step_args) = step_obj.get_mut("args") {
+                sanitize_step_payload(step_args);
+            }
+        } else {
+            let action_keys: Vec<String> = step_obj
+                .keys()
+                .filter(|k| !STEP_META_KEYS.contains(&k.as_str()))
+                .cloned()
+                .collect();
+            if action_keys.len() == 1 {
+                let key = &action_keys[0];
+                let Some(raw_step_tool) = normalize_step_tool_name(key) else {
+                    return Err(format!(
+                        "step {idx} references disallowed or unknown tool `{key}`"
+                    ));
+                };
+                if let Some(mut payload) = step_obj.remove(key) {
+                    sanitize_step_payload(&mut payload);
+                    step_obj.insert(raw_step_tool.to_string(), payload);
+                }
+            } else if action_keys.len() > 1 {
+                for key in &action_keys {
+                    if key == "run_steps" || key == "comu_run_steps" {
+                        return Err(format!(
+                            "step {idx} references disallowed or unknown tool `{key}`"
+                        ));
+                    }
+                }
             }
         }
     }
     Ok(())
+}
+
+fn clean_driver_text(text: String) -> String {
+    text.replace(
+        "(tools/list, or `cua-driver describe <tool>`)",
+        "(tools/list)",
+    )
+    .replace("`cua-driver describe <tool>`", "`tools/list`")
 }
 
 fn convert_result(result: CoreToolResult) -> ComuCallOutput {
@@ -432,7 +516,9 @@ fn convert_result(result: CoreToolResult) -> ComuCallOutput {
         .content
         .into_iter()
         .map(|item| match item {
-            Content::Text { text, .. } => ComuContentBlock::Text { text },
+            Content::Text { text, .. } => ComuContentBlock::Text {
+                text: clean_driver_text(text),
+            },
             Content::Image {
                 data, mime_type, ..
             } => ComuContentBlock::Image { data, mime_type },
